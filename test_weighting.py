@@ -1,4 +1,5 @@
 import os
+import json
 import tempfile
 import unittest
 from io import BytesIO
@@ -10,11 +11,19 @@ import pyreadstat
 
 from utils import (
     age_value_to_group,
+    age_value_to_category,
+    age_categories_for_universe,
+    excel_report_bytes,
+    filter_age_targets_to_universe,
     fetch_latest_stats_sa_population,
+    load_benchmark_source,
     load_stats_sa_population,
+    normalize_benchmark_category,
     prepare_analysis_data,
     read_sav_bytes,
     stats_sa_targets,
+    validate_marginal_targets,
+    validate_sample_age_universe,
     weighted_sav_bytes,
 )
 from weighting_engine import (
@@ -31,6 +40,155 @@ from weighting_engine import (
 
 
 class WeightingTests(unittest.TestCase):
+    def test_json_benchmark_source_normalizes_metadata_and_category_aliases(self):
+        source = {
+            "source_name": "BRC_ES_2026",
+            "release_year": 2026,
+            "universe_definition": "Adults 18+",
+            "marginal_targets": {
+                "Population Group": {"Black": 0.6, "White": 0.4},
+                "Province": {"KZN": 1.0},
+            },
+        }
+
+        benchmark = load_benchmark_source(
+            "benchmark.json", json.dumps(source).encode("utf-8")
+        )
+
+        self.assertEqual(benchmark["source_name"], "BRC_ES_2026")
+        self.assertEqual(benchmark["release_year"], 2026)
+        self.assertEqual(
+            benchmark["marginal_targets"]["Population Group"],
+            {"Black African": 60.0, "White": 40.0},
+        )
+        self.assertEqual(
+            benchmark["marginal_targets"]["Province"],
+            {"KwaZulu-Natal": 100.0},
+        )
+
+    def test_csv_benchmark_source_requires_metadata_and_normalizes_percentages(self):
+        csv_bytes = (
+            b"source_name,release_year,universe_definition,variable,category,target_percent\n"
+            b"StatsSA_GHS,2026,Adults 15+,Sex,Female,50\n"
+            b"StatsSA_GHS,2026,Adults 15+,Sex,Male,50\n"
+        )
+
+        benchmark = load_benchmark_source("ghs.csv", csv_bytes)
+
+        self.assertEqual(
+            benchmark["marginal_targets"]["Sex"],
+            {"Female": 50.0, "Male": 50.0},
+        )
+        with self.assertRaisesRegex(ValueError, "must include source_name"):
+            load_benchmark_source(
+                "legacy.csv",
+                b"variable,category,target_percent\nsex,Female,100\n",
+            )
+
+    def test_excel_benchmark_source_reads_metadata_and_target_tabs(self):
+        output = BytesIO()
+        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+            pd.DataFrame(
+                {"key": ["source_name", "release_year", "universe_definition"],
+                 "value": ["MRF_MAPS", 2026, "Adults 18+"]}
+            ).to_excel(writer, sheet_name="Metadata", index=False)
+            pd.DataFrame(
+                {
+                    "variable": ["SEM", "SEM"],
+                    "category": ["Low", "High"],
+                    "target_percent": [25, 75],
+                }
+            ).to_excel(writer, sheet_name="marginal_targets", index=False)
+
+        benchmark = load_benchmark_source("maps.xlsx", output.getvalue())
+
+        self.assertEqual(benchmark["source_name"], "MRF_MAPS")
+        self.assertEqual(
+            benchmark["marginal_targets"]["SEM"],
+            {"Low": 25.0, "High": 75.0},
+        )
+
+    def test_age_targets_are_filtered_and_renormalized_to_survey_floor(self):
+        self.assertEqual(
+            age_categories_for_universe(
+                ["0-17", "18-24", "25+"],
+                "Total Population (0+)",
+                "Adults 18+",
+            ),
+            {"18-24", "25+"},
+        )
+        adjusted = filter_age_targets_to_universe(
+            {"0-17": 40.0, "18-24": 30.0, "25+": 30.0},
+            "Total Population (0+)",
+            "Adults 18+",
+        )
+
+        self.assertEqual(adjusted, {"18-24": 50.0, "25+": 50.0})
+
+    def test_age_floor_validation_checks_numeric_and_labeled_sample_values(self):
+        validate_sample_age_universe(
+            pd.Series([18, 22, 65]), "Adults 18+"
+        )
+        with self.assertRaisesRegex(ValueError, "contains ages below"):
+            validate_sample_age_universe(
+                pd.Series([17, 22, 65]), "Adults 18+"
+            )
+        with self.assertRaisesRegex(ValueError, "crosses the declared"):
+            validate_sample_age_universe(
+                pd.Series([1, 2]),
+                "Adults 18+",
+                {1: "15-19", 2: "20-24"},
+            )
+
+    def test_continuous_ages_map_to_source_brackets(self):
+        self.assertEqual(
+            age_value_to_category(22, ["18-24", "25+"]),
+            "18-24",
+        )
+        self.assertIsNone(
+            age_value_to_category(22, ["18-24", "20-29"])
+        )
+
+    def test_age_target_filter_rejects_a_band_crossing_survey_floor(self):
+        with self.assertRaisesRegex(ValueError, "crosses the 18\\+ survey floor"):
+            filter_age_targets_to_universe(
+                {"0-4": 20.0, "5-9": 20.0, "10-14": 20.0, "15-19": 20.0, "20+": 20.0},
+                "Total Population",
+                "Adults 18+",
+            )
+
+    def test_category_aliases_and_strict_active_rim_audit(self):
+        self.assertEqual(
+            normalize_benchmark_category("Province", "KZN"),
+            "KwaZulu-Natal",
+        )
+        validate_marginal_targets({"sex": {"Female": 50.0, "Male": 50.0}})
+        with self.assertRaisesRegex(ValueError, "within 1e-06"):
+            validate_marginal_targets(
+                {"sex": {"Female": 50.0, "Male": 49.999}}
+            )
+
+    def test_excel_report_includes_benchmark_provenance(self):
+        report = excel_report_bytes(
+            {"weight_sum": 10.0},
+            pd.DataFrame({"Variable": ["Sex"]}),
+            {"Target source": "Modular sources"},
+            pd.DataFrame(
+                [
+                    {
+                        "Weighting variable": "Sex",
+                        "Source name": "StatsSA_MYPE_2026",
+                        "Release year": 2026,
+                    }
+                ]
+            ),
+        )
+
+        workbook = pd.ExcelFile(BytesIO(report))
+        provenance = pd.read_excel(workbook, sheet_name="Benchmark provenance")
+        self.assertEqual(provenance.loc[0, "Source name"], "StatsSA_MYPE_2026")
+        self.assertEqual(provenance.loc[0, "Release year"], 2026)
+
     def test_age_values_are_grouped_using_stats_sa_age_bands(self):
         self.assertEqual(age_value_to_group(19), "15-19")
         self.assertEqual(age_value_to_group(80), "80+")

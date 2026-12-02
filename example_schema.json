@@ -1,0 +1,16 @@
+{
+  "source_name": "EXAMPLE_ONLY",
+  "release_year": 2026,
+  "universe_definition": "Adults 18+",
+  "marginal_targets": {
+    "Sex": {
+      "Female": 50.0,
+      "Male": 50.0
+    },
+    "SEM": {
+      "Lower": 35.0,
+      "Middle": 45.0,
+      "Higher": 20.0
+    }
+  }
+}

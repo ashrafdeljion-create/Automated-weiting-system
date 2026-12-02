@@ -11,10 +11,13 @@ weighted SPSS file and reports.
   normalization, and diagnostics.
 - `visuals.py` — interactive Plotly comparison, weight distribution, and
   residual-margin charts.
-- `utils.py` — Stats SA benchmark loading, SPSS metadata handling, and report
-  utilities.
-- `.streamlit/config.toml` — navy-and-teal Streamlit theme.
+- `utils.py` — Stats SA and modular benchmark loading, SPSS metadata handling,
+  and report utilities.
+- `.streamlit/config.toml` — navy-and-turquoise Streamlit theme with light and
+  dark palettes.
 - `data/` — archived official Stats SA benchmark CSV and PDF.
+- `benchmarks/example_schema.json` — illustrative modular benchmark schema;
+  its percentages are not official targets.
 - `test_weighting.py` — unit tests for benchmark and weighting behavior.
 
 ## Run locally
@@ -33,8 +36,9 @@ uploader. The app reads variable labels, value labels, and SPSS user-missing
 definitions. It preserves those supported metadata fields when writing the
 weighted `.sav` output and adds a labeled weight variable.
 
-The `.streamlit/config.toml` file provides the navy-and-teal dashboard theme.
-Restart Streamlit after changing theme settings.
+The `.streamlit/config.toml` file provides navy-and-turquoise light and dark
+dashboard palettes. Include this file when deploying so the hosted app uses the
+same palette. Restart Streamlit after changing theme settings.
 
 Run the tests with:
 
@@ -109,6 +113,50 @@ sample-based values are starting points only, not verified benchmarks.
 The live Stats SA publication is fetched when available and cached for one day.
 If it cannot be reached, the app falls back to the official benchmark archive
 in `data/`. The source year and download links are shown in the app.
+
+### Modular benchmark sources
+
+Select **Upload modular benchmark sources** to load multiple metadata-bearing
+JSON, CSV, or Excel files together. The app lets you select a primary
+demographic anchor (defaulting to a `StatsSA_MYPE` source when present), then
+route each survey variable to any uploaded source that supplies its benchmark
+dimension. This supports core demographic margins and secondary SEM, LSM,
+income, employment, and urban/rural margins without changing the weighting
+engines.
+
+JSON files use the following shape:
+
+```json
+{
+  "source_name": "BRC_ES_2026",
+  "release_year": 2026,
+  "universe_definition": "Adults 18+",
+  "marginal_targets": {
+    "Sex": {"Female": 50.0, "Male": 50.0},
+    "SEM": {"Lower": 35.0, "Middle": 45.0, "Higher": 20.0}
+  }
+}
+```
+
+`marginal_targets` can use proportions summing to `1.0` or percentages
+summing to `100.0`. CSV files use `source_name`, `release_year`,
+`universe_definition`, `variable`, `category`, and `target_percent` columns
+(metadata is repeated on each row). Excel files use a `Metadata` tab with
+`key,value` rows and a `marginal_targets` tab with `variable,category,
+target_percent` columns. Metadata is required and retained per weighting rim.
+
+Category harmonization includes common population-group and province aliases.
+For age margins, select the survey universe. Targets are filtered to that age
+floor and re-normalized; if a target age band crosses the survey floor (for
+example `15-19` for an `18+` sample), the app rejects it rather than inventing
+an unsupported within-band estimate. Use target data with a split band such as
+`15-17` and `18-19` in that case.
+
+Before weighting, every active marginal rim is audited to sum to `1.0` or
+`100.0` within `1e-6`. The Excel report includes a **Benchmark provenance**
+sheet listing the source name, release year, universe, and source role for
+each variable. Legacy custom targets remain supported and are marked as
+user-provided without source metadata.
 
 ## Deploy on Streamlit Community Cloud
 

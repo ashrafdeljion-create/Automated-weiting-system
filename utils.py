@@ -1,5 +1,6 @@
 """Stats SA benchmark and common survey data utilities."""
 
+import json
 import re
 from datetime import date
 from io import BytesIO
@@ -320,6 +321,350 @@ def stats_sa_targets(population, geography, dimensions):
     return target
 
 
+def load_benchmark_source(file_name, file_bytes):
+    """Load one metadata-bearing benchmark file into normalized marginal targets."""
+    suffix = Path(file_name).suffix.lower()
+    if suffix == ".json":
+        payload = json.loads(file_bytes.decode("utf-8-sig"))
+        if not isinstance(payload, dict):
+            raise ValueError("A JSON benchmark must contain a metadata object.")
+        metadata = payload.get("metadata", payload)
+        marginal_targets = payload.get("marginal_targets")
+    elif suffix == ".csv":
+        table = pd.read_csv(BytesIO(file_bytes), dtype=str)
+        table.columns = [str(column).strip().lower() for column in table.columns]
+        metadata = _benchmark_csv_metadata(table)
+        marginal_targets = table
+    elif suffix in {".xls", ".xlsx"}:
+        workbook = pd.ExcelFile(BytesIO(file_bytes))
+        sheets = {sheet.strip().lower(): sheet for sheet in workbook.sheet_names}
+        if "metadata" not in sheets or "marginal_targets" not in sheets:
+            raise ValueError(
+                "Excel benchmarks need 'Metadata' and 'marginal_targets' tabs."
+            )
+        metadata = _benchmark_excel_metadata(
+            pd.read_excel(workbook, sheet_name=sheets["metadata"])
+        )
+        marginal_targets = pd.read_excel(
+            workbook, sheet_name=sheets["marginal_targets"]
+        )
+    else:
+        raise ValueError("Benchmark sources must be JSON, CSV, XLS, or XLSX files.")
+
+    required_metadata = {
+        "source_name",
+        "release_year",
+        "universe_definition",
+    }
+    if not isinstance(metadata, dict) or not required_metadata.issubset(metadata):
+        raise ValueError(
+            "Benchmark metadata must include source_name, release_year, "
+            "and universe_definition."
+        )
+    if pd.isna(metadata["source_name"]) or pd.isna(
+        metadata["universe_definition"]
+    ):
+        raise ValueError("Benchmark source_name and universe_definition cannot be blank.")
+    source_name = str(metadata["source_name"]).strip()
+    universe = str(metadata["universe_definition"]).strip()
+    try:
+        release_year_value = float(metadata["release_year"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Benchmark release_year must be a whole year.") from exc
+    if not release_year_value.is_integer():
+        raise ValueError("Benchmark release_year must be a whole year.")
+    release_year = int(release_year_value)
+    if not source_name or not universe:
+        raise ValueError("Benchmark source_name and universe_definition cannot be blank.")
+
+    rows = _benchmark_target_rows(marginal_targets)
+    if rows.empty or not {"variable", "category", "target_percent"}.issubset(
+        rows.columns
+    ):
+        raise ValueError(
+            "marginal_targets must contain variable, category, and target_percent."
+        )
+
+    normalized_rows = []
+    for row in rows.to_dict("records"):
+        if pd.isna(row["variable"]) or pd.isna(row["category"]):
+            raise ValueError("Benchmark variable and category names cannot be blank.")
+        variable = category_label(row["variable"]).strip()
+        category = normalize_benchmark_category(variable, row["category"])
+        if not variable or not category:
+            raise ValueError("Benchmark variable and category names cannot be blank.")
+        try:
+            target_percent = float(row["target_percent"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Benchmark target_percent values must be numeric.") from exc
+        if not pd.notna(target_percent) or target_percent < 0:
+            raise ValueError("Benchmark target_percent values must be non-negative.")
+        normalized_rows.append(
+            {
+                "variable": variable,
+                "category": category,
+                "target_percent": target_percent,
+            }
+        )
+
+    table = pd.DataFrame(normalized_rows)
+    grouped = table.groupby(
+        ["variable", "category"], observed=True, as_index=False
+    )["target_percent"].sum()
+    targets = {}
+    for variable, variable_rows in grouped.groupby("variable", sort=False):
+        values = dict(
+            zip(
+                variable_rows["category"],
+                variable_rows["target_percent"].astype(float),
+            )
+        )
+        total = sum(values.values())
+        if abs(total - 1.0) <= 1e-6:
+            values = {category: value * 100 for category, value in values.items()}
+        elif abs(total - 100.0) > 1e-6:
+            raise ValueError(
+                f"Targets for '{variable}' must sum to 1.0 or 100.0 "
+                f"(currently {total:.8g})."
+            )
+        targets[variable] = values
+
+    return {
+        "source_name": source_name,
+        "release_year": release_year,
+        "universe_definition": universe,
+        "marginal_targets": targets,
+    }
+
+
+def _benchmark_csv_metadata(table):
+    required = {"source_name", "release_year", "universe_definition"}
+    if not required.issubset(table.columns):
+        raise ValueError(
+            "Benchmark CSV columns must include source_name, release_year, "
+            "universe_definition, variable, category, and target_percent."
+        )
+    metadata = {}
+    for key in required:
+        values = table[key].dropna().astype(str).str.strip().unique()
+        if len(values) != 1:
+            raise ValueError(f"Benchmark CSV must have exactly one {key} value.")
+        metadata[key] = values[0]
+    return metadata
+
+
+def _benchmark_excel_metadata(table):
+    table.columns = [str(column).strip().lower() for column in table.columns]
+    if {"key", "value"}.issubset(table.columns):
+        return {
+            str(key).strip().lower(): value
+            for key, value in zip(table["key"], table["value"])
+        }
+    if len(table) == 1:
+        return {
+            str(key).strip().lower(): value for key, value in table.iloc[0].items()
+        }
+    raise ValueError(
+        "The Metadata tab must contain key/value columns or one row of metadata."
+    )
+
+
+def _benchmark_target_rows(marginal_targets):
+    if isinstance(marginal_targets, dict):
+        records = []
+        for variable, categories in marginal_targets.items():
+            if not isinstance(categories, dict):
+                raise ValueError(
+                    "JSON marginal_targets must map variables to category percentages."
+                )
+            records.extend(
+                {
+                    "variable": variable,
+                    "category": category,
+                    "target_percent": percent,
+                }
+                for category, percent in categories.items()
+            )
+        rows = pd.DataFrame.from_records(records)
+    elif isinstance(marginal_targets, list):
+        rows = pd.DataFrame.from_records(marginal_targets)
+    elif isinstance(marginal_targets, pd.DataFrame):
+        rows = marginal_targets.copy()
+    else:
+        raise ValueError("marginal_targets must be a table or variable mapping.")
+    rows.columns = [str(column).strip().lower() for column in rows.columns]
+    return rows
+
+
+def normalize_benchmark_category(variable, value):
+    label = category_label(value).strip()
+    normalized_variable = normalized_label(variable)
+    normalized_value = normalized_label(label)
+    if normalized_variable in {"province", "region"}:
+        aliases = {
+            "kzn": "KwaZulu-Natal",
+            "kwazulunatal": "KwaZulu-Natal",
+            "ec": "Eastern Cape",
+            "fs": "Free State",
+            "gp": "Gauteng",
+            "lp": "Limpopo",
+            "mp": "Mpumalanga",
+            "nc": "Northern Cape",
+            "nw": "North West",
+            "wc": "Western Cape",
+        }
+        return aliases.get(normalized_value, label)
+    if normalized_variable in {
+        "populationgroup",
+        "race",
+        "racepopulationgroup",
+        "ethnicity",
+    }:
+        aliases = {
+            "black": "Black African",
+            "african": "Black African",
+            "blackafrican": "Black African",
+            "indian": "Indian/Asian",
+            "asian": "Indian/Asian",
+            "indianasian": "Indian/Asian",
+        }
+        return aliases.get(normalized_value, label)
+    return label
+
+
+def age_floor_from_universe(universe_definition):
+    normalized = normalized_label(universe_definition)
+    if normalized in {"totalpopulation", "allages", "populationallages"}:
+        return 0
+    match = re.search(r"(\d{1,3})\s*\+", str(universe_definition))
+    if match:
+        return int(match.group(1))
+    raise ValueError(
+        f"Cannot determine the age floor from universe '{universe_definition}'."
+    )
+
+
+def filter_age_targets_to_universe(
+    distribution, benchmark_universe, sample_universe
+):
+    """Filter whole age bands to the survey floor and re-normalize to 100%."""
+    retained_categories = age_categories_for_universe(
+        distribution, benchmark_universe, sample_universe
+    )
+    retained = {
+        category: float(target_percent)
+        for category, target_percent in distribution.items()
+        if category in retained_categories
+    }
+    total = sum(retained.values())
+    if total <= 0:
+        raise ValueError("No age benchmark categories remain for the survey universe.")
+    return {
+        category: target_percent / total * 100
+        for category, target_percent in retained.items()
+    }
+
+
+def age_categories_for_universe(categories, benchmark_universe, sample_universe):
+    benchmark_floor = age_floor_from_universe(benchmark_universe)
+    sample_floor = age_floor_from_universe(sample_universe)
+    if benchmark_floor == sample_floor:
+        return set(categories)
+    if benchmark_floor > sample_floor:
+        raise ValueError(
+            "The age benchmark excludes ages included in the survey universe; "
+            "a broader benchmark is required."
+        )
+
+    retained = set()
+    for category in categories:
+        match = re.fullmatch(
+            r"\s*(\d{1,3})\s*(?:[-–—]\s*(\d{1,3})|(\+))\s*",
+            str(category),
+        )
+        if not match:
+            raise ValueError(
+                f"Cannot filter age category '{category}' to the "
+                f"{sample_universe} universe."
+            )
+        lower = int(match.group(1))
+        upper = None if match.group(3) else int(match.group(2))
+        if upper is not None and upper < sample_floor:
+            continue
+        if lower < sample_floor and (upper is None or upper >= sample_floor):
+            raise ValueError(
+                f"Age category '{category}' crosses the {sample_floor}+ survey "
+                "floor; use finer benchmark age bands to filter it accurately."
+            )
+        retained.add(category)
+    if not retained:
+        raise ValueError("No age benchmark categories remain for the survey universe.")
+    return retained
+
+
+def validate_sample_age_universe(series, sample_universe, value_labels=None):
+    """Reject observed ages or grouped categories below/crossing the declared floor."""
+    sample_floor = age_floor_from_universe(sample_universe)
+    if sample_floor == 0:
+        return
+    labels = value_labels or {}
+    values = series.dropna().unique().tolist()
+    if pd.api.types.is_numeric_dtype(series) and not labels:
+        numeric_values = pd.to_numeric(series.dropna(), errors="coerce")
+        looks_like_ages = (
+            not numeric_values.empty
+            and numeric_values.max() > 15
+            and numeric_values.max() <= 120
+        )
+        if looks_like_ages and (
+            numeric_values.isna().any()
+            or (numeric_values < sample_floor).any()
+        ):
+            raise ValueError(
+                f"The survey data contains ages below the declared "
+                f"{sample_floor}+ universe."
+            )
+        if looks_like_ages:
+            return
+
+    for value in values:
+        label = labels.get(value, value)
+        match = re.fullmatch(
+            r"\s*(\d{1,3})\s*(?:[-–—]\s*(\d{1,3})|(\+))\s*",
+            str(label),
+        )
+        if not match:
+            continue
+        lower = int(match.group(1))
+        upper = None if match.group(3) else int(match.group(2))
+        if upper is not None and upper < sample_floor:
+            raise ValueError(
+                f"The survey data contains age category '{label}' below the "
+                f"declared {sample_floor}+ universe."
+            )
+        if lower < sample_floor and (upper is None or upper >= sample_floor):
+            raise ValueError(
+                f"Survey age category '{label}' crosses the declared "
+                f"{sample_floor}+ universe boundary."
+            )
+
+
+def validate_marginal_targets(targets, tolerance=1e-6):
+    for variable, distribution in targets.items():
+        values = [float(value) for value in distribution.values()]
+        total = sum(values)
+        if not values or any(not pd.notna(value) or value < 0 for value in values):
+            raise ValueError(f"Active target rim '{variable}' is invalid.")
+        if not (
+            abs(total - 1.0) <= tolerance
+            or abs(total - 100.0) <= tolerance
+        ):
+            raise ValueError(
+                f"Active target rim '{variable}' must sum to 1.0 or 100.0 "
+                f"within {tolerance:g} (currently {total:.8g})."
+            )
+
+
 def age_value_to_group(value):
     try:
         age = float(value)
@@ -332,6 +677,29 @@ def age_value_to_group(value):
         return "80+"
     start = (age // 5) * 5
     return f"{start}-{start + 4}"
+
+
+def age_value_to_category(value, categories):
+    try:
+        age = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not age.is_integer() or age < 0 or age > 120:
+        return None
+    age = int(age)
+    matches = []
+    for category in categories:
+        match = re.fullmatch(
+            r"\s*(\d{1,3})\s*(?:[-–—]\s*(\d{1,3})|(\+))\s*",
+            str(category),
+        )
+        if not match:
+            return None
+        lower = int(match.group(1))
+        upper = None if match.group(3) else int(match.group(2))
+        if age >= lower and (upper is None or age <= upper):
+            matches.append(category)
+    return matches[0] if len(matches) == 1 else None
 
 
 def category_label(value):
@@ -530,10 +898,12 @@ def weighted_sav_bytes(data, metadata, weight_column):
         return output_path.read_bytes()
 
 
-def excel_report_bytes(diagnostics, comparison, settings):
+def excel_report_bytes(diagnostics, comparison, settings, provenance=None):
     summary = pd.DataFrame([{**settings, **diagnostics}])
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         summary.to_excel(writer, sheet_name="Diagnostics", index=False)
         comparison.to_excel(writer, sheet_name="Target comparison", index=False)
+        if provenance is not None:
+            provenance.to_excel(writer, sheet_name="Benchmark provenance", index=False)
     return output.getvalue()

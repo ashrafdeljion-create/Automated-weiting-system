@@ -10,17 +10,24 @@ import streamlit as st
 from utils import (
     DIMENSIONS,
     PROVINCES,
+    age_categories_for_universe,
+    age_value_to_category,
     age_value_to_group,
     category_label,
     excel_report_bytes,
+    filter_age_targets_to_universe,
     labeled_category_label,
+    load_benchmark_source,
     load_stats_sa_population,
     make_sample_columns,
+    normalize_benchmark_category,
     prepare_analysis_data,
     read_sav_bytes,
     stats_sa_targets,
     suggested_benchmark_category,
     suggested_dataset_column,
+    validate_marginal_targets,
+    validate_sample_age_universe,
     weighted_sav_bytes,
 )
 from visuals import comparison_figure, margin_error_figure, weight_distribution_figure
@@ -115,6 +122,91 @@ def _map_stats_dimension(data, dimension, variable, categories, metadata, file_k
             )
             key_material = f"{file_key}|{dimension}|{variable}|{value!r}"
             key = "category_map_" + hashlib.sha256(
+                key_material.encode("utf-8")
+            ).hexdigest()[:12]
+            selected = st.selectbox(
+                display_value,
+                options=options,
+                index=selected_index,
+                format_func=lambda item: (
+                    "Select a benchmark category" if item is None else item
+                ),
+                key=key,
+            )
+            if selected is not None:
+                mapping[value] = selected
+    data[output_column] = series.map(mapping)
+    return output_column
+
+
+def _map_benchmark_dimension(
+    data,
+    dimension,
+    variable,
+    categories,
+    metadata,
+    file_key,
+    source_name,
+    output_column=None,
+):
+    output_column = output_column or f"__benchmark_{dimension}"
+    series = data[variable]
+    continuous_age = (
+        "age" in "".join(character for character in dimension.lower() if character.isalnum())
+        and pd.api.types.is_numeric_dtype(series)
+        and series.nunique(dropna=True) > 15
+    )
+    if continuous_age:
+        mapped = series.map(
+            lambda value: age_value_to_category(value, categories)
+        )
+        invalid = series.notna() & mapped.isna()
+        if invalid.any():
+            raise ValueError(
+                f"'{variable}' contains age values outside the supported "
+                "0–120 range or non-integer ages."
+            )
+        data[output_column] = mapped
+        st.caption(
+            f"`{variable}` is grouped into the five-year age bands used by "
+            f"{source_name}."
+        )
+        return output_column
+
+    values = sorted(series.dropna().unique().tolist(), key=str)
+    mapping = {}
+    with st.expander(
+        f"Map **{_variable_label(variable, metadata)}** to {source_name}",
+        expanded=True,
+    ):
+        st.caption(
+            "Review category matches. Numeric codes are never guessed; "
+            "unmapped values are excluded from weighting."
+        )
+        for value in values:
+            raw_value_label = (metadata.variable_value_labels or {}).get(
+                variable, {}
+            ).get(value)
+            display_value = labeled_category_label(
+                variable, value, metadata.variable_value_labels or {}
+            )
+            suggestion = None
+            for candidate in (raw_value_label, display_value, value):
+                if candidate is not None:
+                    normalized = normalize_benchmark_category(dimension, candidate)
+                    suggestion = suggested_benchmark_category(
+                        dimension, normalized, categories
+                    )
+                    if suggestion is not None:
+                        break
+            options = [None, *categories]
+            selected_index = (
+                categories.index(suggestion) + 1
+                if suggestion in categories
+                else 0
+            )
+            key_material = f"{file_key}|{dimension}|{variable}|{value!r}"
+            key = "modular_category_map_" + hashlib.sha256(
                 key_material.encode("utf-8")
             ).hexdigest()[:12]
             selected = st.selectbox(
@@ -298,6 +390,7 @@ def _result_signature(
     targets,
     target_data,
     options,
+    provenance=None,
 ):
     payload = {
         "file": file_key,
@@ -310,6 +403,7 @@ def _result_signature(
             if target_data is not None
             else None
         ),
+        "provenance": provenance,
         "options": options,
     }
     return hashlib.sha256(
@@ -407,6 +501,7 @@ with st.sidebar:
         "Benchmark source",
         [
             "Latest Stats SA population estimates",
+            "Upload modular benchmark sources",
             "Enter target percentages",
             "Upload target CSV",
         ],
@@ -417,6 +512,22 @@ with st.sidebar:
         ),
     )
     target_csv_upload = None
+    modular_uploads = None
+    if source == "Upload modular benchmark sources":
+        modular_uploads = st.file_uploader(
+            "Upload benchmark source files",
+            type=["json", "csv", "xls", "xlsx"],
+            accept_multiple_files=True,
+            key=f"modular_benchmarks_{file_key}",
+            help=(
+                "Each file must include source_name, release_year, "
+                "universe_definition, and marginal_targets."
+            ),
+        )
+        st.caption(
+            "Upload multiple sources to route different weighting variables "
+            "to their documented benchmarks."
+        )
     if source == "Upload target CSV":
         target_csv_upload = st.file_uploader(
             "Upload target CSV",
@@ -456,6 +567,7 @@ targets = {}
 benchmark_population_total = None
 benchmark_year = None
 geography = None
+benchmark_provenance = []
 configured = False
 
 if source == "Latest Stats SA population estimates":
@@ -526,14 +638,55 @@ if source == "Latest Stats SA population estimates":
         for label, dimension in available_dimensions
         if label in selected_dimension_labels
     ]
+    survey_age_universe = None
+    if "age_group" in selected_dimensions:
+        with st.sidebar:
+            survey_age_universe = st.selectbox(
+                "Survey age universe",
+                [
+                    "Select survey age universe",
+                    "Total Population (0+)",
+                    "Adults 15+",
+                    "Adults 18+",
+                ],
+                key=f"stats_survey_universe_{file_key}",
+                help=(
+                    "Choose the sample's actual age universe. Total-population "
+                    "targets are filtered and re-normalized for adult samples."
+                ),
+            )
     if not selected_dimensions:
         st.info("Select at least one Stats SA dimension.")
     else:
         try:
+            if (
+                "age_group" in selected_dimensions
+                and survey_age_universe == "Select survey age universe"
+            ):
+                raise ValueError(
+                    "Select the survey age universe before using age targets."
+                )
             target_data = stats_sa_targets(
                 population, geography, selected_dimensions
             ).copy()
             target_data["target_percent"] = target_data["target_percent"].astype(float)
+            if "age_group" in selected_dimensions:
+                retained_age_categories = age_categories_for_universe(
+                    target_data["age_group"].unique(),
+                    "Total Population (0+)",
+                    survey_age_universe,
+                )
+                target_data = target_data.loc[
+                    target_data["age_group"].isin(retained_age_categories)
+                ].copy()
+                target_total = target_data["population"].sum()
+                if target_total <= 0:
+                    raise ValueError(
+                        "No Stats SA age targets remain for the selected survey universe."
+                    )
+                target_data["target_percent"] = (
+                    target_data["population"] / target_total * 100
+                )
             for dimension in selected_dimensions:
                 target_data[dimension] = target_data[dimension].astype(str)
                 variable_label = next(
@@ -560,6 +713,12 @@ if source == "Latest Stats SA population estimates":
                     )
                 if variable is None:
                     continue
+                if dimension == "age_group":
+                    validate_sample_age_universe(
+                        analysis_data[variable],
+                        survey_age_universe,
+                        (metadata.variable_value_labels or {}).get(variable, {}),
+                    )
                 if variable in source_variables:
                     st.error(
                         f"'{variable}' is mapped more than once. Select a different "
@@ -578,6 +737,21 @@ if source == "Latest Stats SA population estimates":
                 source_to_internal[variable] = internal
                 weight_variables.append(internal)
                 display_names[internal] = variable_label
+                benchmark_provenance.append(
+                    {
+                        "Weighting variable": _variable_label(variable, metadata),
+                        "Benchmark variable": dimension,
+                        "Source name": f"StatsSA_MYPE_{benchmark_year}",
+                        "Release year": benchmark_year,
+                        "Universe definition": "Total Population (0+)",
+                        "Applied survey universe": (
+                            survey_age_universe
+                            if dimension == "age_group"
+                            else ""
+                        ),
+                        "Source role": "Primary anchor",
+                    }
+                )
 
             if len(weight_variables) == len(selected_dimensions):
                 target_data = target_data.rename(
@@ -601,6 +775,7 @@ if source == "Latest Stats SA population estimates":
                 source_variables = []
                 source_to_internal = {}
                 display_names = {}
+                benchmark_provenance = []
         except Exception as exc:
             st.error(f"Could not configure Stats SA targets: {exc}")
             weight_data = pd.DataFrame(index=analysis_data.index)
@@ -608,6 +783,7 @@ if source == "Latest Stats SA population estimates":
             source_variables = []
             source_to_internal = {}
             display_names = {}
+            benchmark_provenance = []
             configured = False
 
     st.info(
@@ -615,6 +791,207 @@ if source == "Latest Stats SA population estimates":
         "For household or personal income, select entered or uploaded targets "
         "from a reputable source; do not treat sample proportions as benchmarks."
     )
+elif source == "Upload modular benchmark sources":
+    loaded_sources = []
+    if modular_uploads:
+        try:
+            loaded_sources = [
+                load_benchmark_source(upload.name, upload.getvalue())
+                for upload in modular_uploads
+            ]
+            source_names = [item["source_name"] for item in loaded_sources]
+            if len(source_names) != len(set(source_names)):
+                raise ValueError(
+                    "Each uploaded benchmark file must have a unique source_name."
+                )
+        except (
+            OSError,
+            UnicodeDecodeError,
+            ValueError,
+            KeyError,
+            TypeError,
+            pd.errors.ParserError,
+        ) as exc:
+            st.error(f"Could not load modular benchmark sources: {exc}")
+
+    if not loaded_sources:
+        st.info(
+            "Upload one or more metadata-bearing benchmark files to configure "
+            "source routing."
+        )
+    else:
+        sources_by_name = {
+            item["source_name"]: item for item in loaded_sources
+        }
+        source_names = list(sources_by_name)
+        default_anchor = next(
+            (
+                name
+                for name in source_names
+                if "statssamype" in "".join(
+                    character.lower() for character in name
+                    if character.isalnum()
+                )
+            ),
+            source_names[0],
+        )
+        with st.sidebar:
+            primary_source = st.selectbox(
+                "Primary demographic anchor",
+                source_names,
+                index=source_names.index(default_anchor),
+                help=(
+                    "The primary source is the default for core demographics. "
+                    "Each variable can be routed to another source."
+                ),
+                key="primary_benchmark_source",
+            )
+            selected_variables = st.multiselect(
+                "Survey variables to weight",
+                options=df.columns.tolist(),
+                format_func=lambda item: _variable_label(item, metadata),
+                help="Select core demographics and any supported socio-economic rims.",
+                key="modular_variables",
+            )
+
+        if selected_variables:
+            target_variable_options = sorted(
+                {
+                    variable
+                    for benchmark in loaded_sources
+                    for variable in benchmark["marginal_targets"]
+                },
+                key=str,
+            )
+            weight_data, source_to_internal = make_sample_columns(
+                analysis_data, selected_variables, "modular"
+            )
+            source_variables = selected_variables
+            used_target_variables = set()
+            for index, variable in enumerate(selected_variables):
+                with st.sidebar:
+                    benchmark_variable = st.selectbox(
+                        f"Benchmark dimension for {_variable_label(variable, metadata)}",
+                        target_variable_options,
+                        key=f"modular_dimension_{file_key}_{variable}",
+                    )
+                providers = [
+                    name
+                    for name, benchmark in sources_by_name.items()
+                    if benchmark_variable in benchmark["marginal_targets"]
+                ]
+                default_provider = (
+                    primary_source if primary_source in providers else providers[0]
+                )
+                with st.sidebar:
+                    provider = st.selectbox(
+                        f"Source for {benchmark_variable}",
+                        providers,
+                        index=providers.index(default_provider),
+                        key=f"modular_provider_{file_key}_{variable}",
+                    )
+                if benchmark_variable in used_target_variables:
+                    st.error(
+                        f"Benchmark dimension '{benchmark_variable}' is routed "
+                        "more than once. Select distinct dimensions."
+                    )
+                    continue
+                used_target_variables.add(benchmark_variable)
+
+                benchmark = sources_by_name[provider]
+                distribution = dict(
+                    benchmark["marginal_targets"][benchmark_variable]
+                )
+                normalized_dimension = "".join(
+                    character.lower()
+                    for character in benchmark_variable
+                    if character.isalnum()
+                )
+                try:
+                    if "age" in normalized_dimension:
+                        universe_choices = [
+                            "Select survey age universe",
+                            "Total Population (0+)",
+                            "Adults 15+",
+                            "Adults 18+",
+                        ]
+                        with st.sidebar:
+                            survey_universe = st.selectbox(
+                                f"Survey age universe for {variable}",
+                                universe_choices,
+                                key=f"survey_universe_{file_key}_{variable}",
+                            )
+                        if survey_universe == "Select survey age universe":
+                            st.error(
+                                f"Select the survey age universe for '{variable}' "
+                                "before using age targets."
+                            )
+                            continue
+                        distribution = filter_age_targets_to_universe(
+                            distribution,
+                            benchmark["universe_definition"],
+                            survey_universe,
+                        )
+                        validate_sample_age_universe(
+                            analysis_data[variable],
+                            survey_universe,
+                            (metadata.variable_value_labels or {}).get(variable, {}),
+                        )
+
+                    internal = _map_benchmark_dimension(
+                        analysis_data,
+                        benchmark_variable,
+                        variable,
+                        list(distribution),
+                        metadata,
+                        file_key,
+                        provider,
+                        output_column=f"__modular_{index}",
+                    )
+                except ValueError as exc:
+                    st.error(f"Could not configure '{benchmark_variable}': {exc}")
+                    continue
+
+                source_to_internal[variable] = internal
+                weight_variables.append(internal)
+                display_names[internal] = benchmark_variable
+                targets[internal] = distribution
+                benchmark_provenance.append(
+                    {
+                        "Weighting variable": _variable_label(variable, metadata),
+                        "Benchmark variable": benchmark_variable,
+                        "Source name": provider,
+                        "Release year": benchmark["release_year"],
+                        "Universe definition": benchmark["universe_definition"],
+                        "Applied survey universe": (
+                            survey_universe
+                            if "age" in normalized_dimension
+                            else ""
+                        ),
+                        "Source role": (
+                            "Primary anchor"
+                            if provider == primary_source
+                            else "Secondary source"
+                        ),
+                    }
+                )
+
+            if len(weight_variables) == len(selected_variables):
+                weight_data = analysis_data[weight_variables].copy()
+                configured = bool(targets) and method != "poststratification"
+                if method == "poststratification":
+                    st.error(
+                        "Modular benchmark files provide marginal targets. "
+                        "Select Raking / RIM or a calibration method."
+                    )
+            else:
+                weight_data = pd.DataFrame(index=analysis_data.index)
+                weight_variables = []
+                source_variables = []
+                source_to_internal = {}
+                display_names = {}
+                targets = {}
+                benchmark_provenance = []
 else:
     with st.sidebar:
         selected_variables = st.multiselect(
@@ -647,7 +1024,10 @@ else:
             st.info("Select one or more survey variables.")
 
 if weight_variables:
-    if source == "Latest Stats SA population estimates":
+    if source in {
+        "Latest Stats SA population estimates",
+        "Upload modular benchmark sources",
+    }:
         row_missing = weight_data[weight_variables].isna().any(axis=1)
         missing_description = "missing or unmapped"
     else:
@@ -671,9 +1051,12 @@ if weight_variables:
         )
     else:
         exclude_incomplete = True
-    if source == "Latest Stats SA population estimates" and missing_row_count and not exclude_incomplete:
+    if source in {
+        "Latest Stats SA population estimates",
+        "Upload modular benchmark sources",
+    } and missing_row_count and not exclude_incomplete:
         st.error(
-            "Unmapped or missing responses cannot match Stats SA categories. "
+            "Unmapped or missing responses cannot match benchmark categories. "
             "Complete the category mapping or exclude those respondents."
         )
         configured = False
@@ -690,7 +1073,10 @@ else:
     active_data = pd.DataFrame(columns=weight_variables, index=analysis_data.index[:0])
     configured = False
 
-if source != "Latest Stats SA population estimates" and weight_variables:
+if source not in {
+    "Latest Stats SA population estimates",
+    "Upload modular benchmark sources",
+} and weight_variables:
     if source == "Enter target percentages":
         st.caption(
             "Targets entered here are editable starting values based on the included "
@@ -781,6 +1167,25 @@ if source != "Latest Stats SA population estimates" and weight_variables:
                     st.error(f"Invalid target CSV: {exc}")
                     configured = False
 
+    if configured:
+        legacy_source = (
+            "Entered target percentages"
+            if source == "Enter target percentages"
+            else "Uploaded target CSV"
+        )
+        for variable in source_variables:
+            internal = source_to_internal[variable]
+            benchmark_provenance.append(
+                {
+                    "Weighting variable": _variable_label(variable, metadata),
+                    "Benchmark variable": variable,
+                    "Source name": legacy_source,
+                    "Release year": "",
+                    "Universe definition": "Not supplied",
+                    "Source role": "User-provided",
+                }
+            )
+
 if source == "Latest Stats SA population estimates" and method == "poststratification":
     if target_data is not None and weight_variables:
         targets = raking_targets_from_target_table(target_data, weight_variables)
@@ -866,9 +1271,14 @@ if configured and not active_data.empty:
                 )
                 if excluded_categories and not use_observed_categories:
                     configured = False
+            validate_marginal_targets(effective_targets)
         except ValueError as exc:
             st.error(f"Target categories do not match the sample: {exc}")
             configured = False
+
+if benchmark_provenance:
+    with st.expander("Benchmark source provenance", expanded=False):
+        st.dataframe(pd.DataFrame(benchmark_provenance), hide_index=True)
 
 with st.sidebar:
     st.header("Output and quality controls", icon=":material/settings:")
@@ -1011,6 +1421,7 @@ current_result_key = _result_signature(
     effective_targets,
     effective_target_data,
     options_signature,
+    benchmark_provenance,
 )
 stored_result = st.session_state.get("weighting_result")
 if stored_result is not None and stored_result.get("key") != current_result_key:
@@ -1120,7 +1531,10 @@ if calculate:
                 weighted_data, metadata, weight_column
             )
             excel_bytes = excel_report_bytes(
-                diagnostics, comparison, final_settings
+                diagnostics,
+                comparison,
+                final_settings,
+                pd.DataFrame(benchmark_provenance),
             )
             csv_bytes = comparison.to_csv(index=False).encode("utf-8")
             diagnostics_csv = pd.DataFrame(
