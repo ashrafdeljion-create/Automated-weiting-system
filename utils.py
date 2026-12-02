@@ -718,6 +718,25 @@ def category_label(value):
     return str(value)
 
 
+def category_display_label(variable, value, variable_value_labels):
+    code = category_label(value)
+    labels = variable_value_labels.get(variable, {})
+    value_label = labels.get(value)
+    if value_label is None:
+        value_label = next(
+            (
+                label
+                for category, label in labels.items()
+                if category_label(category) == code
+            ),
+            None,
+        )
+    if value_label is None:
+        return code
+    label = category_label(value_label)
+    return code if label == code else f"{code}. {label}"
+
+
 def labeled_category_label(variable, value, variable_value_labels):
     labels = variable_value_labels.get(variable, {})
     value_label = labels.get(value)

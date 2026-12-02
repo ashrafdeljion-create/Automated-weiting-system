@@ -13,6 +13,7 @@ from utils import (
     age_categories_for_universe,
     age_value_to_category,
     age_value_to_group,
+    category_display_label,
     category_label,
     excel_report_bytes,
     filter_age_targets_to_universe,
@@ -224,7 +225,7 @@ def _map_benchmark_dimension(
     return output_column
 
 
-def _custom_target_template(data, variables, mapping, method):
+def _custom_target_template(data, variables, mapping, method, metadata):
     margin_method = method != "poststratification"
     if margin_method:
         rows = []
@@ -236,6 +237,11 @@ def _custom_target_template(data, variables, mapping, method):
                     {
                         "variable": variable,
                         "category": str(category),
+                        "category_label": category_display_label(
+                            variable,
+                            category,
+                            metadata.variable_value_labels or {},
+                        ),
                         "target_percent": float(count / len(data) * 100),
                     }
                 )
@@ -250,9 +256,18 @@ def _custom_target_template(data, variables, mapping, method):
         .reset_index()
     )
     joint["target_percent"] = joint["sample_count"] / len(data) * 100
-    return joint.rename(
+    joint = joint.rename(
         columns={mapping[variable]: variable for variable in variables}
     ).drop(columns="sample_count")
+    for variable in variables:
+        joint[f"{variable}_label"] = joint[variable].map(
+            lambda category: category_display_label(
+                variable,
+                category,
+                metadata.variable_value_labels or {},
+            )
+        )
+    return joint
 
 
 def _validate_target_percentages(target, dimensions):
@@ -1084,7 +1099,7 @@ if source not in {
         )
     if not active_data.empty:
         template = _custom_target_template(
-            active_data, source_variables, source_to_internal, method
+            active_data, source_variables, source_to_internal, method, metadata
         )
         if source == "Enter target percentages":
             if len(template) > 500:
@@ -1093,6 +1108,27 @@ if source not in {
                     "instead or group the selected categories."
                 )
             else:
+                target_column_config = {
+                    "target_percent": st.column_config.NumberColumn(
+                        "Target (%)",
+                        min_value=0.0,
+                        max_value=100.0,
+                        format="%.2f",
+                    )
+                }
+                for column in template.columns:
+                    if column == "category_label":
+                        target_column_config[column] = (
+                            st.column_config.TextColumn(
+                                "Category (code and name)"
+                            )
+                        )
+                    elif column.endswith("_label"):
+                        target_column_config[column] = (
+                            st.column_config.TextColumn(
+                                f"{column[:-6]} (code and name)"
+                            )
+                        )
                 edited = st.data_editor(
                     template,
                     key=f"targets_{file_key}_{method}_{'_'.join(source_variables)}",
@@ -1102,14 +1138,7 @@ if source not in {
                     ],
                     num_rows="fixed",
                     hide_index=True,
-                    column_config={
-                        "target_percent": st.column_config.NumberColumn(
-                            "Target (%)",
-                            min_value=0.0,
-                            max_value=100.0,
-                            format="%.2f",
-                        )
-                    },
+                    column_config=target_column_config,
                 )
                 try:
                     if method == "poststratification":
