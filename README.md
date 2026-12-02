@@ -15,6 +15,8 @@ weighted SPSS file and reports.
   and report utilities.
 - `.streamlit/config.toml` — navy-and-turquoise Streamlit theme with light and
   dark palettes.
+- `assets/plus94_research_logo.png` — Plus 94 Research logo displayed in the
+  app header. Include this file when sharing or deploying the app.
 - `data/` — archived official Stats SA benchmark CSV and PDF.
 - `benchmarks/example_schema.json` — illustrative modular benchmark schema;
   its percentages are not official targets.

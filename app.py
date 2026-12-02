@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -43,6 +44,9 @@ from weighting_engine import (
     trim_and_normalize_weights,
     weighting_diagnostics,
 )
+
+
+LOGO_PATH = Path(__file__).parent / "assets" / "plus94_research_logo.png"
 
 
 st.set_page_config(
@@ -427,7 +431,12 @@ def _result_signature(
 
 
 with st.container(border=True):
-    title_col, badge_col = st.columns([5, 2])
+    logo_col, title_col, badge_col = st.columns(
+        [1, 5, 2],
+        vertical_alignment="center",
+    )
+    with logo_col:
+        st.image(str(LOGO_PATH), width=130)
     with title_col:
         st.caption("RESEARCH DATA WORKSPACE")
         st.title("Survey weighting studio", icon=":material/analytics:")
